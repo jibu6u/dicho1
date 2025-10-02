@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WebXR Per‑Eye Stimulus (Amblyopia Dichoptic Demo)</title>
+  <style>
+    html, body { margin: 0; height: 100%; background:#000; color:#ddd; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; }
+    #ui { position: fixed; left: 12px; top: 12px; background: rgba(0,0,0,0.55); padding: 10px 12px; border-radius: 12px; backdrop-filter: blur(6px); border: 1px solid rgba(255,255,255,0.08); }
+    #ui label { display: block; font-size: 13px; margin: 6px 0 2px; }
+    #ui input[type="color"] { width: 48px; height: 28px; border: none; background: none; }
+    #ui .row { display:flex; gap:8px; align-items:center; }
+    #help { font-size: 12px; line-height: 1.35; opacity: .9; margin-top: 6px; }
+    button, select, input { font: inherit; }
+    #enter { margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div class="row"><strong>양안 분리 데모</strong></div>
+    <label>왼쪽 눈(약시안 가정) 색</label>
+    <div class="row">
+      <input id="leftColor" type="color" value="#ff4da6" title="Left eye stimulus color" />
+      <label style="margin-left:8px">형태</label>
+      <select id="leftShape">
+        <option value="cube">큐브</option>
+        <option value="sphere">스피어</option>
+        <option value="ring">링</option>
+      </select>
+    </div>
+
+    <label>오른쪽 눈(도미넌트안 가정) 색</label>
+    <div class="row">
+      <input id="rightColor" type="color" value="#3ddcff" title="Right eye stimulus color" />
+      <label style="margin-left:8px">형태</label>
+      <select id="rightShape">
+        <option value="cube">큐브</option>
+        <option value="sphere">스피어</option>
+        <option value="ring">링</option>
+      </select>
+    </div>
+
+    <label>공통(양눈 모두) 자극</label>
+    <div class="row">
+      <input id="bothColor" type="color" value="#ffffff" title="Both‑eyes cue color" />
+      <select id="bothShape">
+        <option value="grid">그리드</option>
+        <option value="floor">바닥 플레인</option>
+        <option value="none">없음</option>
+      </select>
+    </div>
+
+    <label>도미넌트 눈 대비 감소(훈련용)</label>
+    <input id="rightContrast" type="range" min="0" max="100" value="50" />
+
+    <div class="row" style="margin-top:6px">
+      <button id="enter">VR 시작</button>
+      <button id="recenter">재배치</button>
+    </div>
+    <div id="help">Tip: 왼/오른 눈 객체는 각 눈 카메라 레이어로 분리 렌더링됩니다. 도미넌트안 대비를 낮춰 약시안 가중치를 높이는 다이코틱 훈련 시나리오를 실험해 보세요.</div>
+  </div>
+
+  <script type="module">
+    // Load THREE from ESM CDN
+    import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+    import { VRButton } from 'https://unpkg.com/three@0.160.0/examples/jsm/webxr/VRButton.js';
+
+    // --- renderer & scene ---
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    renderer.xr.enabled = true; // WebXR on
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 50);
+    camera.position.set(0, 1.4, 1.5);
+
+    // Lights
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x222233, 0.8);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.7); dir.position.set(2, 2, 1);
+    scene.add(dir);
+
+    // Floor grid (both eyes by default)
+    const grid = new THREE.GridHelper(8, 24, 0xffffff, 0x666666);
+    grid.material.opacity = 0.25; grid.material.transparent = true;
+    grid.position.y = 0;
+    scene.add(grid);
+
+    // Objects for each eye
+    const leftGroup = new THREE.Group(); // will be seen by LEFT eye only
+    const rightGroup = new THREE.Group(); // will be seen by RIGHT eye only
+    const bothGroup = new THREE.Group(); // seen by both
+
+    scene.add(leftGroup, rightGroup, bothGroup);
+
+    // Layer scheme:
+    // left eye camera -> layer 1
+    // right eye camera -> layer 2
+    // both eyes -> layer 0 (default) visible to both
+    leftGroup.traverse(o => o.layers && o.layers.set(1));
+    rightGroup.traverse(o => o.layers && o.layers.set(2));
+
+    // helpers to build shapes
+    function makeMesh(shape, color) {
+      const mat = new THREE.MeshStandardMaterial({ color, metalness: 0.1, roughness: 0.4 });
+      let geo;
+      if (shape === 'cube') geo = new THREE.BoxGeometry(0.35, 0.35, 0.35);
+      else if (shape === 'sphere') geo = new THREE.SphereGeometry(0.22, 32, 16);
+      else if (shape === 'ring') geo = new THREE.TorusGeometry(0.26, 0.06, 16, 100);
+      else geo = new THREE.BoxGeometry(0.3,0.3,0.3);
+      return new THREE.Mesh(geo, mat);
+    }
+
+    // initial meshes
+    let leftMesh = makeMesh('cube', 0xff4da6);
+    let rightMesh = makeMesh('cube', 0x3ddcff);
+    let bothMesh = null;
+
+    leftMesh.position.set(-0.25, 1.5, -1.2);
+    rightMesh.position.set(0.25, 1.5, -1.2);
+
+    leftGroup.add(leftMesh);
+    rightGroup.add(rightMesh);
+
+    function setBoth(shape, color) {
+      if (bothMesh) { bothGroup.remove(bothMesh); bothMesh.geometry.dispose(); bothMesh.material.dispose(); bothMesh = null; }
+      if (shape === 'grid') {
+        // faint cross as fusion cue
+        const g = new THREE.Group();
+        const m = new THREE.MeshBasicMaterial({ color, transparent:true, opacity:0.6 });
+        const bar1 = new THREE.Mesh(new THREE.PlaneGeometry(0.02, 0.3), m);
+        const bar2 = new THREE.Mesh(new THREE.PlaneGeometry(0.3, 0.02), m);
+        bar1.position.set(0, 1.5, -1.2);
+        bar2.position.set(0, 1.5, -1.2);
+        g.add(bar1, bar2);
+        bothMesh = g;
+      } else if (shape === 'floor') {
+        const plane = new THREE.Mesh(new THREE.PlaneGeometry(8,8), new THREE.MeshStandardMaterial({ color, metalness:0, roughness:1 }));
+        plane.rotation.x = -Math.PI/2; plane.position.y = 0.001;
+        bothMesh = plane;
+      } else {
+        return; // none
+      }
+      bothGroup.add(bothMesh);
+    }
+
+    setBoth('grid', 0xffffff);
+
+    // UI wiring
+    const leftColor = document.getElementById('leftColor');
+    const rightColor = document.getElementById('rightColor');
+    const bothColor = document.getElementById('bothColor');
+    const leftShape = document.getElementById('leftShape');
+    const rightShape = document.getElementById('rightShape');
+    const bothShape = document.getElementById('bothShape');
+    const rightContrast = document.getElementById('rightContrast');
+
+    leftColor.addEventListener('input', () => { leftMesh.material.color.set(leftColor.value); });
+    rightColor.addEventListener('input', () => { rightMesh.material.color.set(rightColor.value); });
+    bothColor.addEventListener('input', () => { if (bothMesh) {
+      if (bothMesh.material) bothMesh.material.color.set(bothColor.value);
+      else bothMesh.children.forEach(c => c.material.color.set(bothColor.value));
+    }});
+
+    leftShape.addEventListener('change', () => {
+      leftGroup.remove(leftMesh); leftMesh.geometry.dispose(); leftMesh.material.dispose();
+      leftMesh = makeMesh(leftShape.value, leftColor.value);
+      leftMesh.position.set(-0.25, 1.5, -1.2);
+      leftMesh.layers.set(1);
+      leftGroup.add(leftMesh);
+    });
+
+    rightShape.addEventListener('change', () => {
+      rightGroup.remove(rightMesh); rightMesh.geometry.dispose(); rightMesh.material.dispose();
+      rightMesh = makeMesh(rightShape.value, rightColor.value);
+      rightMesh.position.set(0.25, 1.5, -1.2);
+      rightMesh.layers.set(2);
+      rightGroup.add(rightMesh);
+    });
+
+    bothShape.addEventListener('change', () => setBoth(bothShape.value, bothColor.value));
+
+    // Dominant eye contrast (right eye)
+    // We simulate contrast reduction by multiplying color towards neutral gray.
+    function applyRightContrast() {
+      const v = rightContrast.value / 100; // 0..1
+      const c = new THREE.Color(rightColor.value);
+      const gray = 0.5; // target neutral
+      c.lerp(new THREE.Color(gray,gray,gray), 1 - v);
+      rightMesh.material.color.copy(c);
+      rightMesh.material.needsUpdate = true;
+    }
+    rightContrast.addEventListener('input', applyRightContrast);
+    applyRightContrast();
+
+    // Per‑eye layer routing happens via the XR ArrayCamera.
+    function setPerEyeLayers() {
+      const xrCam = renderer.xr.getCamera(camera); // ArrayCamera in XR
+      if (xrCam && xrCam.cameras && xrCam.cameras.length >= 2) {
+        const camL = xrCam.cameras[0];
+        const camR = xrCam.cameras[1];
+        camL.layers.enable(1); // see leftGroup
+        camL.layers.enable(0); // see both
+        camL.layers.disable(2);
+
+        camR.layers.enable(2); // see rightGroup
+        camR.layers.enable(0); // see both
+        camR.layers.disable(1);
+      }
+    }
+
+    // Animation
+    let t = 0;
+    renderer.setAnimationLoop((time, frame) => {
+      t += 0.0016 * (time ? 1 : 0);
+      leftMesh.rotation.y += 0.015; leftMesh.rotation.x += 0.007;
+      rightMesh.rotation.y -= 0.012; rightMesh.rotation.x += 0.006;
+      leftMesh.position.x = -0.32 + Math.sin(t*2.1)*0.05;
+      rightMesh.position.x = 0.32 + Math.sin(t*2.0+1.57)*0.05;
+      setPerEyeLayers();
+      renderer.render(scene, camera);
+    });
+
+    // VR button
+    document.getElementById('enter').addEventListener('click', async () => {
+      try {
+        document.body.appendChild(VRButton.createButton(renderer));
+        // auto click the VRButton if possible
+        const btn = document.querySelector('button.webxr-button');
+        if (btn) btn.click();
+      } catch (e) {
+        alert('WebXR 시작 실패: ' + e.message + '\n(HTTPS 또는 localhost 에서 열었는지 확인)');
+      }
+    });
+
+    document.getElementById('recenter').addEventListener('click', () => {
+      camera.position.set(0, 1.4, 1.5);
+      camera.lookAt(0,1.4,-1.2);
+    });
+
+    // Resize
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    // Non‑XR preview camera look
+    camera.lookAt(0, 1.4, -1.2);
+  </script>
+</body>
+</html>
